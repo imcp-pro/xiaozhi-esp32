@@ -20,6 +20,9 @@
 #ifdef SOC_HMAC_SUPPORTED
 #include <esp_hmac.h>
 #endif
+#ifdef CONFIG_XIAOZHI_PROVISION_NVS
+#include <mbedtls/md.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -63,7 +66,50 @@ bool Ota::IsValidUrl(std::string_view url) {
            (!(parsed.field_set & (1 << UF_PORT)) || parsed.port > 0);
 }
 
+#ifdef CONFIG_XIAOZHI_PROVISION_NVS
+// Parse one hexadecimal digit without relying on sscanf. The ESP-IDF
+// newlib-nano scanf implementation does not handle the C99 'hh' length
+// modifier reliably (%02hhx was observed parsing decimal digits only),
+// which silently corrupts the provisioned device key.
+static int HexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool IsValidProvisionKey(const std::string& hex_key) {
+    if (hex_key.size() < 64) {
+        return false;
+    }
+    for (std::size_t i = 0; i < 64; ++i) {
+        if (HexNibble(hex_key[i]) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 Ota::Ota() {
+#ifdef CONFIG_XIAOZHI_PROVISION_NVS
+    {
+        Settings settings("provision", true);
+        std::string sn = settings.GetString("sn");
+        std::string hex_key = settings.GetString("key");
+        if (!sn.empty() && IsValidProvisionKey(hex_key)) {
+            serial_number_ = sn;
+            has_serial_number_ = true;
+            has_provision_nvs_ = true;
+            ESP_LOGI(TAG, "Using Serial Number and Device Key from NVS");
+        } else if (!sn.empty() || !hex_key.empty()) {
+            ESP_LOGW(TAG, "Incomplete or invalid NVS provisioning data; falling back to eFuse");
+        }
+    }
+    if (has_provision_nvs_) {
+        return;
+    }
+#endif
 #ifdef ESP_EFUSE_BLOCK_USR_DATA
     // USER_DATA may contain board metadata instead of a textual serial number.
     uint8_t serial_number[32] = {0};
@@ -540,22 +586,63 @@ std::string Ota::GetActivationPayload() {
     }
 
     std::string hmac_hex;
-#ifdef SOC_HMAC_SUPPORTED
-    uint8_t hmac_result[32]; // SHA-256 输出为32字节
-    
-    // 使用Key0计算HMAC
-    esp_err_t ret = esp_hmac_calculate(HMAC_KEY0, (uint8_t*)activation_challenge_.data(), activation_challenge_.size(), hmac_result);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "HMAC calculation failed: %s", esp_err_to_name(ret));
-        return "{}";
-    }
+#ifdef CONFIG_XIAOZHI_PROVISION_NVS
+    if (has_provision_nvs_) {
+        Settings settings("provision", true);
+        std::string hex_key = settings.GetString("key");
+        if (!IsValidProvisionKey(hex_key)) {
+            ESP_LOGE(TAG, "HMAC calculation failed: provisioning key is not valid hex");
+            return "{}";
+        }
 
-    for (size_t i = 0; i < sizeof(hmac_result); i++) {
-        char buffer[3];
-        sprintf(buffer, "%02x", hmac_result[i]);
-        hmac_hex += buffer;
-    }
+        uint8_t hmac_result[32];
+        uint8_t key_bin[32] = {0};
+        // Convert hex to bin manually. Do not use scanf("%02hhx") here:
+        // newlib-nano's limited scanf parses that format as decimal, which
+        // silently produces the wrong HMAC key for any key containing a-f.
+        for (int i = 0; i < 32; i++) {
+            int hi = HexNibble(hex_key[2 * i]);
+            int lo = HexNibble(hex_key[2 * i + 1]);
+            if (hi < 0 || lo < 0) {
+                ESP_LOGE(TAG, "HMAC calculation failed: provisioning key is not valid hex");
+                return "{}";
+            }
+            key_bin[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+
+        mbedtls_md_context_t ctx;
+        mbedtls_md_init(&ctx);
+        mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+        mbedtls_md_hmac_starts(&ctx, key_bin, 32);
+        mbedtls_md_hmac_update(&ctx, (const unsigned char*)activation_challenge_.data(), activation_challenge_.size());
+        mbedtls_md_hmac_finish(&ctx, hmac_result);
+        mbedtls_md_free(&ctx);
+
+        for (size_t i = 0; i < sizeof(hmac_result); i++) {
+            char buffer[3];
+            sprintf(buffer, "%02x", hmac_result[i]);
+            hmac_hex += buffer;
+        }
+    } else
 #endif
+    {
+#ifdef SOC_HMAC_SUPPORTED
+        uint8_t hmac_result[32]; // SHA-256 输出为32字节
+
+        // 使用Key0计算HMAC
+        esp_err_t ret = esp_hmac_calculate(HMAC_KEY0, (uint8_t*)activation_challenge_.data(), activation_challenge_.size(), hmac_result);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "HMAC calculation failed: %s", esp_err_to_name(ret));
+            return "{}";
+        }
+
+        for (size_t i = 0; i < sizeof(hmac_result); i++) {
+            char buffer[3];
+            sprintf(buffer, "%02x", hmac_result[i]);
+            hmac_hex += buffer;
+        }
+#endif
+    }
 
     cJSON *payload = cJSON_CreateObject();
     cJSON_AddStringToObject(payload, "algorithm", "hmac-sha256");

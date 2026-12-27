@@ -52,6 +52,9 @@ private:
     bool has_server_time_ = false;
     bool has_activation_code_ = false;
     bool has_serial_number_ = false;
+#ifdef CONFIG_XIAOZHI_PROVISION_NVS
+    bool has_provision_nvs_ = false;
+#endif
     bool has_activation_challenge_ = false;
     std::string current_version_;
     std::string firmware_version_;

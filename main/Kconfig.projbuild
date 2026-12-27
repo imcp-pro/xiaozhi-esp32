@@ -6,6 +6,16 @@ config OTA_URL
     help
         The application will access this URL to check for new firmwares and server address.
 
+config XIAOZHI_PROVISION_NVS
+    bool "Read Serial Number and Device Key from NVS"
+    default n
+    help
+        When enabled, the device reads the Serial Number and Device Key from the
+        "provision" NVS namespace (keys "sn" and "key") and uses them for activation
+        instead of the eFuse values. The values are written before boot by flashing
+        the NVS partition. If either value is missing or the key is invalid, the
+        device falls back to the eFuse activation path.
+
 choice
     prompt "Flash Assets"
     default FLASH_DEFAULT_ASSETS if !USE_EMOTE_MESSAGE_STYLE
