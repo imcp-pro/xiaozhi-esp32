@@ -2,6 +2,8 @@
 
 (English | [中文](README_zh.md) | [日本語](README_ja.md))
 
+> **imcp.pro custom branch:** This branch (`nvs-key`) is customized for [imcp.pro](https://imcp.pro). The NVS provisioning feature described below is not part of the upstream XiaoZhi firmware.
+
 ## Introduction
 
 📖 [XiaoZhi AI Guides & Help](https://docs.xiaozhi.me/en/)
@@ -13,6 +15,69 @@
 As a voice interaction entry, the XiaoZhi AI chatbot leverages the AI capabilities of large models like Qwen / DeepSeek, and achieves multi-terminal control via the MCP protocol.
 
 <img src="docs/mcp-based-graph.jpg" alt="Control everything via MCP" width="320">
+
+## imcp.pro NVS provisioning
+
+This branch is maintained for the [imcp.pro](https://imcp.pro) platform. It lets the imcp.pro provisioning tool write the device Serial Number and Device Key directly to the NVS partition, so the firmware can use those credentials during activation without burning eFuse.
+
+The feature is controlled by `CONFIG_XIAOZHI_PROVISION_NVS` (default `n`):
+
+- If both NVS `provision/sn` and `provision/key` exist and the key is a valid 64-character hex string, activation uses the NVS Serial Number and computes the signature with software HMAC-SHA256.
+- If either value is missing, or the key is invalid, the firmware logs a warning and falls back to the original eFuse path.
+- When the option is disabled, the firmware keeps the upstream eFuse behavior.
+- The firmware does not listen for provisioning commands over UART/USB. Provisioning is done by writing the NVS partition before boot.
+
+See [docs/web_provisioning_design.md](docs/web_provisioning_design.md) for the short design note.
+
+### Enable and build
+
+Use ESP-IDF v6.0.1 or later (`release/v6.1` is recommended). Enable the option in `menuconfig` or add it to `sdkconfig`:
+
+```text
+CONFIG_XIAOZHI_PROVISION_NVS=y
+```
+
+```bash
+idf.py build
+idf.py -p <PORT> app-flash
+```
+
+`app-flash` writes only the application partition, preserving the existing NVS data. A normal `idf.py flash` also does not write the NVS partition by default.
+
+### Provision the NVS partition
+
+The imcp.pro provisioning tool should write these entries:
+
+| Namespace | Key | Type | Value |
+| --- | --- | --- | --- |
+| `provision` | `sn` | string | Device Serial Number |
+| `provision` | `key` | string | Device Key, 64 hex characters (32 bytes) |
+
+If you generate the NVS binary yourself, the partition offset and size must match the board's partition table (for example, `0x9000` and `0x4000` in `partitions/v2/16m.csv`). The upstream firmware already reads the optional `wifi/ota_url` key.
+
+```csv
+key,type,encoding,value
+provision,namespace,,
+sn,data,string,SCDC-20241105-001
+key,data,string,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+```bash
+python3 $IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py generate nvs.csv nvs.bin 0x4000
+python3 -m esptool --chip <chip> --port <port> write_flash 0x9000 nvs.bin
+```
+
+### Porting to another XiaoZhi fork
+
+This branch includes a coding-agent skill at [`.opencode/skills/imcp-pro-nvs-provision/SKILL.md`](.opencode/skills/imcp-pro-nvs-provision/SKILL.md). It guides OpenCode and similar agents through inspecting the target codebase, resolving conflicts, and adapting this behavior instead of applying a blind patch.
+
+Paste the following prompt into your coding agent (the URL assumes the skill is available on `imcp-pro/xiaozhi-esp32`; use `main` instead of the branch if it has been merged there):
+
+```text
+Install the imcp.pro NVS provisioning skill and use it on this repository.
+1. Download https://raw.githubusercontent.com/imcp-pro/xiaozhi-esp32/nvs-key/.opencode/skills/imcp-pro-nvs-provision/SKILL.md to ~/.config/opencode/skills/imcp-pro-nvs-provision/SKILL.md (create the directory if needed).
+2. Read the file, then apply the imcp.pro NVS provisioning customization to the current XiaoZhi codebase. Inspect the existing Kconfig and Ota code, adapt to this repository, resolve conflicts explicitly instead of applying a blind patch, and report the changed files and validation.
+```
 
 ## Recent Updates
 

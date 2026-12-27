@@ -2,6 +2,8 @@
 
 （日本語 | [中文](README_zh.md) | [English](README.md)）
 
+> **imcp.pro カスタムブランチ:** このブランチ (`nvs-key`) は [imcp.pro](https://imcp.pro) 向けにカスタマイズされたコードであり、以下の NVS provisioning 機能は XiaoZhi 公式ファームウェアの機能ではありません。
+
 ## はじめに
 
 📖 シャオジーAIの公式ガイド：[English](https://docs.xiaozhi.me/en/) | [中文](https://docs.xiaozhi.me/zh/)
@@ -13,6 +15,69 @@
 シャオジーAIチャットボットは音声インタラクションの入口として、Qwen / DeepSeekなどの大規模モデルのAI能力を活用し、MCPプロトコルを通じてマルチエンド制御を実現します。
 
 <img src="docs/mcp-based-graph.jpg" alt="MCPであらゆるものを制御" width="320">
+
+## imcp.pro NVS provisioning
+
+このブランチは [imcp.pro](https://imcp.pro) プラットフォーム向けのカスタマイズです。imcp.pro のプロビジョニングツールがデバイスの Serial Number と Device Key を NVS パーティションへ直接書き込み、ファームウェアはアクティベーション時にその値を使用します。eFuse を焼く必要はありません。
+
+機能は `CONFIG_XIAOZHI_PROVISION_NVS`（デフォルト: 無効）で制御します。
+
+- NVS の `provision/sn` と `provision/key` が両方存在し、key が有効な 64 文字の 16 進文字列である場合、アクティベーションでは NVS の Serial Number を使用し、ソフトウェア HMAC-SHA256 で署名を計算します。
+- どちらかが欠けている、または key が無効な場合は警告を出力し、従来の eFuse 経路へフォールバックします。
+- このオプションが無効の場合、上流の eFuse 動作を維持します。
+- ファームウェアは UART/USB 経由でプロビジョニングコマンドを待ち受けません。設定は起動前に NVS パーティションへ直接書き込みます。
+
+設計メモは [docs/web_provisioning_design.md](docs/web_provisioning_design.md) を参照してください。
+
+### 有効化とビルド
+
+ESP-IDF v6.0.1 以降が必要です（`release/v6.1` を推奨）。`menuconfig` で有効にするか、`sdkconfig` に追加します。
+
+```text
+CONFIG_XIAOZHI_PROVISION_NVS=y
+```
+
+```bash
+idf.py build
+idf.py -p <PORT> app-flash
+```
+
+`app-flash` はアプリケーションパーティションだけを書き込むため、既存の NVS データは保持されます。通常の `idf.py flash` もデフォルトでは NVS パーティションを書き込みません。
+
+### NVS パーティションへの書き込み
+
+imcp.pro のプロビジョニングツールは以下の NVS エントリを書き込みます。
+
+| ネームスペース | キー | 型 | 値 |
+| --- | --- | --- | --- |
+| `provision` | `sn` | string | デバイスの Serial Number |
+| `provision` | `key` | string | Device Key、64 文字の 16 進文字列（32 バイト） |
+
+NVS バイナリを自分で生成する場合、パーティションのオフセットとサイズはボードのパーティションテーブルに合わせる必要があります（例: `partitions/v2/16m.csv` では `0x9000` と `0x4000`）。上流ファームウェアは任意の `wifi/ota_url` キーにも対応しています。
+
+```csv
+key,type,encoding,value
+provision,namespace,,
+sn,data,string,SCDC-20241105-001
+key,data,string,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+```bash
+python3 $IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py generate nvs.csv nvs.bin 0x4000
+python3 -m esptool --chip <chip> --port <port> write_flash 0x9000 nvs.bin
+```
+
+### 他の XiaoZhi フォークへの移植
+
+このブランチにはコーディングエージェント用の skill が含まれています：[`.opencode/skills/imcp-pro-nvs-provision/SKILL.md`](.opencode/skills/imcp-pro-nvs-provision/SKILL.md)。OpenCode などのコーディングエージェントが対象コードベースを分析し、コードの競合を明示的に処理しながら機能を適応するための手順を提供します。patch をそのまま適用するためのものではありません。
+
+以下の prompt をコーディングエージェントに貼り付けてください（URL は skill が `imcp-pro/xiaozhi-esp32` にある前提です。メインブランチへマージ済みの場合は `nvs-key` を `main` に置き換えてください）。
+
+```text
+imcp.pro の XiaoZhi NVS provisioning skill をインストールして、このリポジトリに適用してください。
+1. https://raw.githubusercontent.com/imcp-pro/xiaozhi-esp32/nvs-key/.opencode/skills/imcp-pro-nvs-provision/SKILL.md を ~/.config/opencode/skills/imcp-pro-nvs-provision/SKILL.md にダウンロードしてください（ディレクトリがなければ作成）。
+2. そのファイルを読み、imcp.pro NVS provisioning のカスタマイズを現在の XiaoZhi コードベースに適用してください。既存の Kconfig と Ota のアクティベーション実装を確認し、このリポジトリの構造に合わせて調整し、競合は明示的に処理してください。patch をそのまま適用せず、変更したファイルと検証結果を報告してください。
+```
 
 ## 最近の更新
 

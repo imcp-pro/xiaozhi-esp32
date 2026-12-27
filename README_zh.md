@@ -2,6 +2,8 @@
 
 （中文 | [English](README.md) | [日本語](README_ja.md)）
 
+> **imcp.pro 定制分支：** 当前 `nvs-key` 分支是为 [imcp.pro](https://imcp.pro) 定制的代码，下面的 NVS provisioning 功能不属于上游 XiaoZhi 固件的原有功能。
+
 ## 介绍
 
 📖 [小智 AI 教程与帮助](https://docs.xiaozhi.me/zh/)
@@ -13,6 +15,69 @@
 小智 AI 聊天机器人作为一个语音交互入口，利用 Qwen / DeepSeek 等大模型的 AI 能力，通过 MCP 协议实现多端控制。
 
 <img src="docs/mcp-based-graph.jpg" alt="通过MCP控制万物" width="320">
+
+## imcp.pro NVS Provisioning
+
+本分支为 [imcp.pro](https://imcp.pro) 平台定制：imcp.pro 的产测工具可以把设备 Serial Number 和 Device Key 直接写入 NVS 分区，固件在激活时使用这些值，无需烧录 eFuse。
+
+功能由编译选项 `CONFIG_XIAOZHI_PROVISION_NVS` 控制（默认关闭）：
+
+- 当 NVS `provision/sn` 和 `provision/key` 都存在，并且 key 是合法的 64 位十六进制字符串时，激活使用 NVS 中的 Serial Number，并用软件 HMAC-SHA256 计算签名。
+- 缺少任意一项，或 key 非法时，固件打印警告，回退到原有的 eFuse 路径。
+- 关闭该选项时，固件保持上游的 eFuse 行为。
+- 固件不会监听 UART/USB 串口的产测指令；配置在启动前直接写入 NVS 分区。
+
+设计说明见 [docs/web_provisioning_design.md](docs/web_provisioning_design.md)。
+
+### 开启和编译
+
+需要 ESP-IDF v6.0.1 或以上版本（推荐 `release/v6.1`）。在 `menuconfig` 中开启 **Xiaozhi Assistant → Read Serial Number and Device Key from NVS**，或写入 `sdkconfig`：
+
+```text
+CONFIG_XIAOZHI_PROVISION_NVS=y
+```
+
+```bash
+idf.py build
+idf.py -p <PORT> app-flash
+```
+
+`app-flash` 只写 app 分区，不会修改已有的 NVS 数据。正常的 `idf.py flash` 默认也不会写 NVS 分区。
+
+### 写入 NVS 分区
+
+imcp.pro 产测工具需要写入以下 NVS 条目：
+
+| 命名空间 | 键 | 类型 | 值 |
+| --- | --- | --- | --- |
+| `provision` | `sn` | string | 设备 Serial Number |
+| `provision` | `key` | string | Device Key，64 位十六进制字符串（32 字节） |
+
+如果自行生成 NVS 二进制，分区偏移和大小必须与板子的分区表一致（例如 `partitions/v2/16m.csv` 中的 `0x9000` 和 `0x4000`）。上游固件已支持可选的 `wifi/ota_url` 键。
+
+```csv
+key,type,encoding,value
+provision,namespace,,
+sn,data,string,SCDC-20241105-001
+key,data,string,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+```bash
+python3 $IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py generate nvs.csv nvs.bin 0x4000
+python3 -m esptool --chip <chip> --port <port> write_flash 0x9000 nvs.bin
+```
+
+### 移植到其他小智分支
+
+本分支内置了一个编程 Agent 使用的 skill：[`.opencode/skills/imcp-pro-nvs-provision/SKILL.md`](.opencode/skills/imcp-pro-nvs-provision/SKILL.md)。它指导 OpenCode 等编程 Agent 先分析目标代码库，再按其中的要求实现该功能，并显式处理代码冲突，而不是直接套用 patch。
+
+将下面这段 prompt 粘贴给你的编程 Agent（URL 假设 skill 位于 `imcp-pro/xiaozhi-esp32`；如果已合入主分支，把 `nvs-key` 换成 `main`）：
+
+```text
+请安装并使用 imcp.pro 的 XiaoZhi NVS provisioning skill：
+1. 下载 https://raw.githubusercontent.com/imcp-pro/xiaozhi-esp32/nvs-key/.opencode/skills/imcp-pro-nvs-provision/SKILL.md 到 ~/.config/opencode/skills/imcp-pro-nvs-provision/SKILL.md（目录不存在时先创建）。
+2. 阅读该文件，然后按照其中的流程把 imcp.pro NVS provisioning 定制应用到当前代码仓库。请先分析现有的 Kconfig 和 Ota 激活实现，按本仓库结构进行适配，明确处理冲突，不要直接套 patch，最后汇报修改的文件和验证结果。
+```
 
 ## 近期更新
 
