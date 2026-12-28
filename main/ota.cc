@@ -21,7 +21,7 @@
 #include <esp_hmac.h>
 #endif
 #ifdef CONFIG_XIAOZHI_PROVISION_NVS
-#include <mbedtls/md.h>
+#include <psa/crypto.h>
 #endif
 
 #include <algorithm>
@@ -610,13 +610,35 @@ std::string Ota::GetActivationPayload() {
             key_bin[i] = static_cast<uint8_t>((hi << 4) | lo);
         }
 
-        mbedtls_md_context_t ctx;
-        mbedtls_md_init(&ctx);
-        mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
-        mbedtls_md_hmac_starts(&ctx, key_bin, 32);
-        mbedtls_md_hmac_update(&ctx, (const unsigned char*)activation_challenge_.data(), activation_challenge_.size());
-        mbedtls_md_hmac_finish(&ctx, hmac_result);
-        mbedtls_md_free(&ctx);
+        psa_status_t status = psa_crypto_init();
+        if (status != PSA_SUCCESS) {
+            ESP_LOGE(TAG, "HMAC calculation failed: PSA init %ld", static_cast<long>(status));
+            return "{}";
+        }
+
+        psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+        psa_set_key_type(&attributes, PSA_KEY_TYPE_HMAC);
+        psa_set_key_bits(&attributes, 256);
+        psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_MESSAGE);
+        psa_set_key_algorithm(&attributes, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+        psa_key_id_t key_id = PSA_KEY_ID_NULL;
+        status = psa_import_key(&attributes, key_bin, sizeof(key_bin), &key_id);
+        psa_reset_key_attributes(&attributes);
+        if (status != PSA_SUCCESS) {
+            ESP_LOGE(TAG, "HMAC calculation failed: PSA key import %ld", static_cast<long>(status));
+            return "{}";
+        }
+
+        size_t mac_length = 0;
+        status = psa_mac_compute(
+            key_id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+            reinterpret_cast<const uint8_t*>(activation_challenge_.data()),
+            activation_challenge_.size(), hmac_result, sizeof(hmac_result), &mac_length);
+        psa_destroy_key(key_id);
+        if (status != PSA_SUCCESS || mac_length != sizeof(hmac_result)) {
+            ESP_LOGE(TAG, "HMAC calculation failed: PSA MAC %ld", static_cast<long>(status));
+            return "{}";
+        }
 
         for (size_t i = 0; i < sizeof(hmac_result); i++) {
             char buffer[3];

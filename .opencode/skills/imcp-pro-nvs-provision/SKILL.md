@@ -34,7 +34,7 @@ Search for the current activation and provisioning code before editing:
 rg -n "class Ota|Ota::Ota|GetActivationPayload|esp_hmac_calculate|HMAC_KEY0|Serial-Number|serial_number_" main
 rg -n "config .*PROVISION|OTA_URL" main/Kconfig* 2>/dev/null
 rg -n "GetString\(|SetString\(|class Settings" main
-rg -n "mbedtls|PRIV_REQUIRES|REQUIRES" main/CMakeLists.txt main/idf_component.yml
+rg -n "psa|mbedtls|PRIV_REQUIRES|REQUIRES" main/CMakeLists.txt main/idf_component.yml
 ```
 
 Answer these questions before changing anything:
@@ -50,7 +50,7 @@ Answer these questions before changing anything:
 - If the target already implements part of this feature, merge at the behavior level. Reuse existing NVS helpers and activation plumbing; do not add a second source of truth for the Serial Number or Device Key.
 - If `CONFIG_XIAOZHI_PROVISION_NVS` already exists with different semantics, stop and report the conflict before repurposing it. If a rename is needed, ask the user.
 - If the activation code has moved or been refactored, implement the behavior in the new location. The code below is a reference shape, not a required class layout.
-- If the target uses a crypto abstraction other than mbedtls, compute HMAC-SHA256 through that abstraction. Otherwise use the project's existing mbedtls dependency and guard the include behind the new config option.
+- Compute the software HMAC-SHA256 through the target's existing crypto layer. On ESP-IDF 6.x, XiaoZhi uses PSA Crypto (`psa/crypto.h`); the legacy `mbedtls_md_hmac_*` helpers are not available by default in Mbed TLS 4. Guard the crypto include behind the new config option.
 - If the target's eFuse path has been removed or renamed, preserve its equivalent fallback path. If no fallback is possible, stop and explain what the user must decide.
 - Do not change the NVS namespace names, key names, serial number format, or HMAC payload contract to make the code easier to port.
 - Preserve unrelated worktree changes. Do not reformat files you did not need to change.
@@ -139,11 +139,11 @@ The target's equivalent of `serial_number_` / `has_serial_number_` must be set b
 
 ### 5. Software HMAC path in the activation payload
 
-Guard the mbedtls include with the feature option:
+Guard the PSA Crypto include with the feature option:
 
 ```cpp
 #ifdef CONFIG_XIAOZHI_PROVISION_NVS
-#include <mbedtls/md.h>
+#include <psa/crypto.h>
 #endif
 ```
 
@@ -172,13 +172,36 @@ Then select the software path at runtime within the compile-time guard:
         }
 
         uint8_t hmac_result[32];
-        mbedtls_md_context_t ctx;
-        mbedtls_md_init(&ctx);
-        mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
-        mbedtls_md_hmac_starts(&ctx, key_bin, 32);
-        mbedtls_md_hmac_update(&ctx, (const unsigned char*)activation_challenge_.data(), activation_challenge_.size());
-        mbedtls_md_hmac_finish(&ctx, hmac_result);
-        mbedtls_md_free(&ctx);
+
+        psa_status_t status = psa_crypto_init();
+        if (status != PSA_SUCCESS) {
+            ESP_LOGE(TAG, "HMAC calculation failed: PSA init %ld", static_cast<long>(status));
+            return "{}";
+        }
+
+        psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+        psa_set_key_type(&attributes, PSA_KEY_TYPE_HMAC);
+        psa_set_key_bits(&attributes, 256);
+        psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_MESSAGE);
+        psa_set_key_algorithm(&attributes, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+        psa_key_id_t key_id = PSA_KEY_ID_NULL;
+        status = psa_import_key(&attributes, key_bin, sizeof(key_bin), &key_id);
+        psa_reset_key_attributes(&attributes);
+        if (status != PSA_SUCCESS) {
+            ESP_LOGE(TAG, "HMAC calculation failed: PSA key import %ld", static_cast<long>(status));
+            return "{}";
+        }
+
+        size_t mac_length = 0;
+        status = psa_mac_compute(
+            key_id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+            reinterpret_cast<const uint8_t*>(activation_challenge_.data()),
+            activation_challenge_.size(), hmac_result, sizeof(hmac_result), &mac_length);
+        psa_destroy_key(key_id);
+        if (status != PSA_SUCCESS || mac_length != sizeof(hmac_result)) {
+            ESP_LOGE(TAG, "HMAC calculation failed: PSA MAC %ld", static_cast<long>(status));
+            return "{}";
+        }
 
         for (size_t i = 0; i < sizeof(hmac_result); i++) {
             char buffer[3];
